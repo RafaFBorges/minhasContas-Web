@@ -12,6 +12,7 @@ import { clearUserPreferences, ExpenseDisabledDictionary } from '@/app/actions/c
 import { User } from '@/domain/User'
 import { RequestLogout, RequestSession } from '@/comunication/login'
 import { SESSION_EXPIRED_EVENT } from '@/comunication/ApiResthandler'
+import { useLogRequestResponder } from './logRequestHook'
 
 
 interface UserContextType {
@@ -205,6 +206,9 @@ export function UserProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     loadSavedUser()
   }, [])
+
+  // Pedidos de log do suporte (intra): respondidos em segundo plano enquanto há sessão
+  useLogRequestResponder(userInfo.hasSession)
 
   // O /api avisa quando a sessão acabou de vez (refresh token vencido ou encerrado em outro lugar)
   useEffect(() => {

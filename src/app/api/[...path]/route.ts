@@ -9,13 +9,18 @@ export const dynamic = 'force-dynamic'
 // Proxy para a API. É uma lista fechada: só estes caminhos e métodos passam, e nunca /login, /refresh ou /logout
 // (esses têm rotas próprias em /api/auth, que cuidam dos cookies).
 const PROTECTED_ROOTS = new Set(['expense', 'category'])
+// Só esta consulta do cliente logado (pedido de logs do suporte); nenhum outro caminho nem método sob log-requests
+const PENDING_LOG_REQUEST = 'log-requests/pending'
 const PUBLIC_ROOTS = new Set(['register'])
 const METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE'])
 const SEGMENT = /^[A-Za-z0-9_-]{1,64}$/
 
-function targetOf(segments: string[]): { path: string, isPublic: boolean } | null {
+function targetOf(segments: string[], method: string): { path: string, isPublic: boolean } | null {
   if (segments.length === 0 || 8 < segments.length || !segments.every(s => SEGMENT.test(s)))
     return null
+
+  if (segments.join('/') === PENDING_LOG_REQUEST)
+    return method === 'GET' ? { path: PENDING_LOG_REQUEST, isPublic: false } : null
 
   const root = segments[0]
   if (!PROTECTED_ROOTS.has(root) && !PUBLIC_ROOTS.has(root))
@@ -31,7 +36,7 @@ async function handle(request: NextRequest, context: { params: Promise<{ path: s
   if (!isSameOriginRequest(request))
     return FORBIDDEN_ORIGIN()
 
-  const target = targetOf((await context.params).path ?? [])
+  const target = targetOf((await context.params).path ?? [], request.method)
   if (target == null)
     return json(404, { message: 'Not Found' })
 

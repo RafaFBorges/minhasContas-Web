@@ -13,6 +13,10 @@ export const LOG_FLUSH_INTERVAL_MS = 2000
 export const LOG_MAX_BATCH = 50
 export const LOG_MAX_PENDING = 100
 export const LOG_MAX_FILE_BYTES = 5 * 1024 * 1024
+// Pedidos de log vindos do suporte (intra): primeira checagem logo depois do login, depois a cada intervalo com a aba visível
+export const LOG_REQUEST_FIRST_CHECK_MS = 5 * 1000
+export const LOG_REQUEST_CHECK_INTERVAL_MS = 5 * 60 * 1000
+export const LOG_REQUEST_UPLOAD_TIMEOUT_MS = 2 * 60 * 1000
 // debug só em desenvolvimento, para não gerar ruído nem crescer o arquivo em produção
 export const LOG_MIN_LEVEL = process.env.NODE_ENV === 'development' ? 'debug' : 'info'
 
