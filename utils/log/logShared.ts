@@ -26,6 +26,11 @@ export function formatLogDate(date: Date) {
   return `${date.getFullYear()}-${month}-${day}`
 }
 
+// Web Lock do arquivo do dia: quem escreve (o worker) e quem lê para enviar ao intra tomam o mesmo, e nunca ao mesmo tempo
+export function lockName(date: string) {
+  return `log-file-${date}`
+}
+
 export function logFileName(date: string) {
   return `${date}.log`
 }

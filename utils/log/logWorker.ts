@@ -1,5 +1,5 @@
 import { LOG_DIR, LOG_MAX_FILE_BYTES } from '../DataConstants'
-import { LOG_FILE_REGEX, WorkerRequest, WorkerResponse, getRetentionLimitDate, logFileName } from './logShared'
+import { LOG_FILE_REGEX, WorkerRequest, WorkerResponse, getRetentionLimitDate, lockName, logFileName } from './logShared'
 
 // Roda dentro de um Web Worker: é o único lugar que escreve no OPFS.
 // createSyncAccessHandle só existe em worker e permite append sem reescrever o arquivo.
@@ -24,10 +24,6 @@ const encoder = new TextEncoder()
 
 // Serializa o processamento: cada pedido só começa quando o anterior terminou
 let chain: Promise<void> = Promise.resolve()
-
-function lockName(date: string) {
-  return `log-file-${date}`
-}
 
 async function getLogDir() {
   const root = await navigator.storage.getDirectory()
