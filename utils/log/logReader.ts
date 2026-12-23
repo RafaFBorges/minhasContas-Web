@@ -10,8 +10,15 @@ export interface LogFile {
   content: Blob
 }
 
+// Por que não deu para ler os logs. É o código que o intra aceita em POST /requests/{id}/read-error (lista fechada, sem texto livre)
+export type ReadErrorCode = 'UNSUPPORTED' | 'READ_FAILED'
+
 // Não deu para ler os logs (navegador sem OPFS, erro de leitura...). NÃO é "sem logs": quem recebe isto não responde ao pedido
-export class LogUnreadableError extends Error {}
+export class LogUnreadableError extends Error {
+  constructor(message: string, readonly code: ReadErrorCode = 'READ_FAILED') {
+    super(message)
+  }
+}
 
 function isSupported() {
   return typeof navigator !== 'undefined'
@@ -19,9 +26,21 @@ function isSupported() {
     && typeof navigator.locks?.request === 'function'
 }
 
+// O navegador recusa o OPFS (modo privado, armazenamento bloqueado, contexto inseguro): é limite do navegador, não falha de leitura
+const BROWSER_LIMIT_ERRORS = new Set(['SecurityError', 'NotSupportedError', 'NotAllowedError'])
+
 // Pasta de logs. Só "ainda não existe" vale como "nenhum log": qualquer outra falha sobe
 async function openLogDir(): Promise<FileSystemDirectoryHandle | null> {
-  const root = await navigator.storage.getDirectory()
+  let root: FileSystemDirectoryHandle
+  try {
+    root = await navigator.storage.getDirectory()
+  } catch (error) {
+    if (error instanceof DOMException && BROWSER_LIMIT_ERRORS.has(error.name))
+      throw new LogUnreadableError('o navegador não deu acesso ao OPFS: ' + error.name, 'UNSUPPORTED')
+
+    throw error
+  }
+
   try {
     return await root.getDirectoryHandle(LOG_DIR)
   } catch (error) {
@@ -34,7 +53,7 @@ async function openLogDir(): Promise<FileSystemDirectoryHandle | null> {
 
 export async function listLogFileNames(): Promise<string[]> {
   if (!isSupported())
-    throw new LogUnreadableError('OPFS ou Web Locks indisponíveis')
+    throw new LogUnreadableError('OPFS ou Web Locks indisponíveis', 'UNSUPPORTED')
 
   try {
     const dir = await openLogDir()
@@ -48,7 +67,7 @@ export async function listLogFileNames(): Promise<string[]> {
 
     return names
   } catch (error) {
-    throw new LogUnreadableError('falha ao listar os logs: ' + String(error))
+    throw error instanceof LogUnreadableError ? error : new LogUnreadableError('falha ao listar os logs: ' + String(error))
   }
 }
 
@@ -57,7 +76,9 @@ export async function listLogFileNames(): Promise<string[]> {
 // (o worker pode passar dele em uma linha de aviso, que aqui fica de fora)
 export async function readLogFile(name: string): Promise<LogFile> {
   const match = LOG_FILE_REGEX.exec(name)
-  if (!isSupported() || match == null)
+  if (!isSupported())
+    throw new LogUnreadableError('OPFS ou Web Locks indisponíveis', 'UNSUPPORTED')
+  if (match == null)
     throw new LogUnreadableError('arquivo de log inválido: ' + name)
 
   try {
