@@ -2,34 +2,48 @@ import { handleGET } from '@/comunication/ApiResthandler'
 import { LOG_REQUEST_UPLOAD_TIMEOUT_MS } from '../DataConstants'
 import { logger } from './logger'
 import { logManager } from './logManager'
-import { LogFile, LogUnreadableError, listLogFileNames, readLogFile } from './logReader'
-import { MAX_UPLOAD_BYTES, Outcome, PendingLogRequest, answerUrlsOf, outcomeOfStatus, selectLogFiles } from './logRequestRules'
+import { LogFile, LogUnreadableError, ReadErrorCode, listLogFileNames, readLogFile } from './logReader'
+import { AnswerUrls, MAX_UPLOAD_BYTES, Outcome, PendingLogRequest, answerUrlsOf, outcomeOfReadErrorStatus, outcomeOfStatus, selectLogFiles } from './logRequestRules'
 
 // Responde ao pedido de logs que o suporte fez para este usuário (projeto intra):
 //  1. pergunta à API (pelo /api do Next) se há um pedido pendente; a API devolve o endereço do intra e um ticket de poucos minutos;
 //  2. lê os logs do período no OPFS;
 //  3. fala DIRETO com o intra: envia os arquivos, ou avisa "sem logs" quando a leitura funcionou e não achou nenhum.
-// Um pedido recebe uma única resposta. Por isso, se não deu para ler os logs, NÃO se responde nada (nem "sem logs"): o pedido continua
-// pendente e a próxima checagem tenta de novo. O 409 do intra (já respondido) conta como enviado: o aviso à API pode demorar cerca de 1 minuto
+// Um pedido recebe uma única resposta. Por isso, se não deu para ler os logs, NÃO se responde ao pedido (nem "sem logs"): ele continua
+// pendente e a próxima checagem tenta de novo. O suporte é avisado do motivo por POST .../read-error (só um código, que não conclui o
+// pedido), uma vez por pedido e por código nesta sessão (parando também se o intra recusar o aviso de vez, como um intra antigo sem a rota).
+// Sem Web Locks não se responde, mas o aviso UNSUPPORTED sai do mesmo jeito. O 409 do intra (já respondido) conta como enviado: o aviso à API pode demorar cerca de 1 minuto
 
 const ANSWER_LOCK = 'minhascontas-log-request-answer'
 
 // Pedidos que o intra recusou (400/404/413): repetir não muda nada, então não tenta de novo até recarregar a página
 const refused = new Set<string>()
 
+// Último código de erro de leitura já resolvido com o intra, por pedido (guardado ou recusado de vez): não repete o mesmo aviso a cada
+// checagem. O intra guarda só o código do último aviso, então se a causa mudar (ex.: READ_FAILED e depois UNSUPPORTED) o código novo é enviado
+const readErrorReported = new Map<string, ReadErrorCode>()
+
+// O aviso roda dentro do lock entre abas: com o intra lento ele não pode segurar esse lock pelo tempo de um envio de arquivos
+const READ_ERROR_TIMEOUT_MS = 10_000
+
+// AbortSignal.timeout não existe em Safari antigo e em alguns WebViews: sem ele nenhum envio sairia
+function timeoutSignal(ms: number): AbortSignal {
+  if (typeof AbortSignal.timeout === 'function')
+    return AbortSignal.timeout(ms)
+
+  const controller = new AbortController()
+  setTimeout(() => controller.abort(new DOMException('tempo esgotado', 'TimeoutError')), ms)
+
+  return controller.signal
+}
+
 async function fetchPending(): Promise<PendingLogRequest | null> {
   // 204 (nenhum pedido) chega como null
   return await handleGET<PendingLogRequest | null>('log-requests/pending')
 }
 
-async function send(pending: PendingLogRequest, files: LogFile[]): Promise<Response | null> {
+async function send(pending: PendingLogRequest, urls: AnswerUrls, files: LogFile[]): Promise<Response | null> {
   const noLogs = files.length === 0
-  const urls = answerUrlsOf(pending)
-  if (urls == null) {
-    // O ticket só vai para o endereço deste pedido, em https: qualquer outra coisa é recusada sem enviar nada
-    logger.error('logRequest.untrustedUrl', { requestId: pending.requestId })
-    return null
-  }
   const url = noLogs ? urls.noLogs : urls.files
 
   let body: FormData | undefined
@@ -47,12 +61,69 @@ async function send(pending: PendingLogRequest, files: LogFile[]): Promise<Respo
       body,
       credentials: 'omit',
       cache: 'no-store',
-      signal: AbortSignal.timeout(uploadTimeoutMs(files)),
+      signal: timeoutSignal(uploadTimeoutMs(files)),
     })
   } catch (error) {
     // Rede fora, CORS, tempo esgotado: tenta de novo na próxima checagem (o motivo fica no log: sem isto o pedido só "não anda")
     logger.warn('logRequest.sendFailed', { requestId: pending.requestId, files: files.length, error })
     return null
+  }
+}
+
+// O erro com este código já foi resolvido com o intra neste pedido: não se registra no log nem se avisa de novo a cada checagem
+function isReadErrorKnown(pending: PendingLogRequest, code: ReadErrorCode): boolean {
+  return readErrorReported.get(pending.requestId) === code
+}
+
+// Falhas do aviso (intra fora do ar, lento...) vão para o log que pode ser enviado ao suporte: registra só a primeira de cada tipo por
+// pedido e código, não a cada checagem
+const readErrorProblemsLogged = new Set<string>()
+
+function logReadErrorProblem(pending: PendingLogRequest, code: ReadErrorCode, event: string, data: Record<string, unknown>) {
+  const key = `${pending.requestId}:${code}:${event}:${String(data.status ?? '')}`
+  if (readErrorProblemsLogged.has(key))
+    return
+
+  readErrorProblemsLogged.add(key)
+  logger.warn(event, { requestId: pending.requestId, ...data })
+}
+
+// Avisa o intra de que a leitura dos logs falhou. Nunca lança nem decide nada sobre o pedido: se o aviso não chegar, ele continua pendente do
+// mesmo jeito e a próxima checagem tenta de novo. O ticket vai só no cabeçalho, como no envio.
+// Devolve 'new-ticket' quando o intra recusou o ticket (401/403), para quem chama pedir outro; nos outros casos o valor não importa
+async function reportReadError(pending: PendingLogRequest, code: ReadErrorCode): Promise<Outcome> {
+  if (isReadErrorKnown(pending, code))
+    return 'done'
+
+  const urls = answerUrlsOf(pending)
+  if (urls == null) {
+    // Registra que já foi resolvido (sem enviar nada) para o erro não se repetir a cada checagem
+    logger.error('logRequest.untrustedUrl', { requestId: pending.requestId })
+    readErrorReported.set(pending.requestId, code)
+
+    return 'refused'
+  }
+
+  try {
+    const response = await fetch(urls.readError, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + pending.ticket, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+      credentials: 'omit',
+      cache: 'no-store',
+      signal: timeoutSignal(READ_ERROR_TIMEOUT_MS),
+    })
+    const outcome = outcomeOfReadErrorStatus(response.status)
+    if (outcome === 'done' || outcome === 'refused')
+      readErrorReported.set(pending.requestId, code)
+    if (outcome !== 'done')
+      logReadErrorProblem(pending, code, 'logRequest.readErrorNotAccepted', { status: response.status, outcome })
+
+    return outcome
+  } catch (error) {
+    logReadErrorProblem(pending, code, 'logRequest.readErrorNotSent', { error })
+
+    return 'retry'
   }
 }
 
@@ -87,19 +158,31 @@ async function readFiles(pending: PendingLogRequest): Promise<LogFile[]> {
 }
 
 async function answer(pending: PendingLogRequest): Promise<Outcome> {
+  const urls = answerUrlsOf(pending)
+  if (urls == null) {
+    // O ticket só vai para o endereço deste pedido, em https: qualquer outra coisa é recusada sem ler nem enviar nada, e não se tenta de novo
+    logger.error('logRequest.untrustedUrl', { requestId: pending.requestId })
+    return 'refused'
+  }
+
   let files: LogFile[]
   try {
     files = await readFiles(pending)
   } catch (error) {
-    if (error instanceof LogUnreadableError)
-      logger.warn('logRequest.unreadable', { requestId: pending.requestId, reason: error.message })
-    else
-      logger.error('logRequest.readFailed', { requestId: pending.requestId, error })
+    const code: ReadErrorCode = error instanceof LogUnreadableError ? error.code : 'READ_FAILED'
+    // Só a primeira vez entra no log (que vai para o OPFS e pode ser enviado): o mesmo erro a cada checagem só o encheria
+    if (!isReadErrorKnown(pending, code)) {
+      if (error instanceof LogUnreadableError)
+        logger.warn('logRequest.unreadable', { requestId: pending.requestId, reason: error.message })
+      else
+        logger.error('logRequest.readFailed', { requestId: pending.requestId, error })
+    }
 
-    return 'retry'
+    // O pedido segue pendente; só um ticket recusado muda o caminho (pede outro e tenta uma vez mais)
+    return await reportReadError(pending, code) === 'new-ticket' ? 'new-ticket' : 'retry'
   }
 
-  const response = await send(pending, files)
+  const response = await send(pending, urls, files)
   if (response == null)
     return 'retry'
 
@@ -115,14 +198,14 @@ async function answer(pending: PendingLogRequest): Promise<Outcome> {
   return outcome
 }
 
-async function answerPending(): Promise<void> {
+async function answerPending(handle: (pending: PendingLogRequest) => Promise<Outcome> = answer): Promise<void> {
   // Se o ticket vencer ou for recusado, pede outro e tenta uma vez mais
   for (let attempt = 0; attempt < 2; attempt++) {
     const pending = await fetchPending()
     if (pending == null || refused.has(pending.requestId))
       return
 
-    const outcome = await answer(pending)
+    const outcome = await handle(pending)
     if (outcome === 'refused')
       refused.add(pending.requestId)
     if (outcome !== 'new-ticket')
@@ -130,15 +213,32 @@ async function answerPending(): Promise<void> {
   }
 }
 
+// Sem Web Locks não dá para responder (duas abas mandariam o mesmo pedido), mas dá para avisar o motivo: o aviso não conclui nada e é
+// seguro repetir. Sem isto o suporte nunca saberia que o navegador é o problema
+// Um 'refused' daqui põe o pedido inteiro no set refused, embora a recusa fosse só do aviso. É intencional: sem Web Locks este navegador não
+// poderia responder ao pedido de qualquer jeito (com locks, o mesmo caso volta como 'retry' e não grava nada).
+// (Sem Web Locks cada checagem ainda consulta o pedido pendente, mesmo com o aviso já resolvido: é uma chamada barata e esse navegador é raro)
+async function reportUnsupported(pending: PendingLogRequest): Promise<Outcome> {
+  if (!isReadErrorKnown(pending, 'UNSUPPORTED'))
+    logger.warn('logRequest.unreadable', { requestId: pending.requestId, reason: 'Web Locks indisponível' })
+
+  return await reportReadError(pending, 'UNSUPPORTED')
+}
+
 let running = false
 
 // Chamada pelo app logado, uma vez depois do login e de tempos em tempos. Nunca lança: um erro aqui não pode afetar a tela
 export async function answerLogRequests(): Promise<void> {
-  if (running || typeof navigator === 'undefined' || typeof navigator.locks?.request !== 'function')
+  if (running || typeof navigator === 'undefined')
     return
 
   running = true
   try {
+    if (typeof navigator.locks?.request !== 'function') {
+      await answerPending(reportUnsupported)
+      return
+    }
+
     // Uma aba por vez (as outras esperam a próxima checagem): sem isto duas abas mandariam o mesmo pedido
     await navigator.locks.request(ANSWER_LOCK, { ifAvailable: true }, async (lock) => {
       if (lock == null)

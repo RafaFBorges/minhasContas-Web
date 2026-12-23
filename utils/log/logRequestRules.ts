@@ -49,10 +49,12 @@ export function selectLogFiles(names: string[], from: string, to: string): strin
 // pode ir para o endereço de ESTE pedido (.../requests/{id}/files) em https (http só para a própria máquina, em desenvolvimento).
 // LIMITE CONHECIDO: o host não é conferido (vem da API). Uma API comprometida poderia mandar o ticket e os logs a outro servidor; travar o destino
 // numa origem do intra vinda de configuração do Web fica para o deploy do intra (ver o backlog).
-// O pedido sem logs tem rota própria, ao lado da de envio: .../requests/{id}/files -> .../requests/{id}/no-logs
+// O pedido sem logs e o aviso de erro de leitura têm rota própria, ao lado da de envio: .../requests/{id}/files -> .../requests/{id}/no-logs
+// e .../requests/{id}/read-error
 export interface AnswerUrls {
   files: string
   noLogs: string
+  readError: string
 }
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
@@ -68,9 +70,12 @@ export function answerUrlsOf(pending: Pick<PendingLogRequest, 'requestId' | 'upl
     url.search = ''
     url.hash = ''
     const files = url.toString()
-    url.pathname = url.pathname.slice(0, -'/files'.length) + '/no-logs'
+    const base = url.pathname.slice(0, -'/files'.length)
+    url.pathname = base + '/no-logs'
+    const noLogs = url.toString()
+    url.pathname = base + '/read-error'
 
-    return { files, noLogs: url.toString() }
+    return { files, noLogs, readError: url.toString() }
   } catch {
     return null
   }
@@ -81,6 +86,7 @@ export function answerUrlsOf(pending: Pick<PendingLogRequest, 'requestId' | 'upl
 //  - new-ticket: ticket vencido ou recusado (401/403): pede outro à API e tenta de novo uma vez
 //  - refused: o intra recusou o conteúdo ou o pedido (400, 404, 413): repetir não muda nada, então não tenta de novo nesta sessão
 //  - retry: falha de rede ou do servidor (5xx, 408, 429...): tenta de novo na próxima checagem, com ticket novo
+//  - o aviso de erro de leitura (read-error) usa as mesmas regras: ver outcomeOfReadErrorStatus
 export type Outcome = 'done' | 'new-ticket' | 'refused' | 'retry'
 
 export function outcomeOfStatus(status: number): Outcome {
@@ -92,4 +98,13 @@ export function outcomeOfStatus(status: number): Outcome {
     return 'refused'
 
   return 'retry'
+}
+
+// Resposta do intra ao aviso de erro de leitura. É igual à do envio, só que o sucesso é 204 (e não 201):
+//  - done: o intra guardou o aviso (204) ou o pedido já não precisa dele (409 já respondido, 410 vencido)
+//  - refused: o intra recusou o aviso (400, 404, 413; 404 é, por exemplo, um intra antigo sem a rota): repetir não muda nada
+//  - new-ticket / retry: ticket recusado, falha de rede ou do servidor: o aviso pode ser tentado de novo
+// Em done e refused o aviso não é repetido a cada checagem
+export function outcomeOfReadErrorStatus(status: number): Outcome {
+  return status === 204 ? 'done' : outcomeOfStatus(status)
 }
